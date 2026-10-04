@@ -9,7 +9,7 @@ tools through MCP Streamable HTTP.
 Slackquery is the search sister project to
 [Slackpipe](https://github.com/thomasmaerz/slackpipe), which owns multi-workspace
 Slack extraction and canonical DuckDB production. See the
-[Slackpipe technical documentation](https://github.com/thomasmaerz/slackpipe-docs)
+[Slackpipe technical documentation](https://github.com/thomasmaerz/slackpipe/wiki)
 for the upstream data contract.
 
 ## Example deployment

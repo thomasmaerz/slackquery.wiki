@@ -25,4 +25,4 @@
 **Sister project**
 
 - [Slackpipe](https://github.com/thomasmaerz/slackpipe)
-- [Slackpipe docs](https://github.com/thomasmaerz/slackpipe-docs)
+- [Slackpipe wiki](https://github.com/thomasmaerz/slackpipe/wiki)
