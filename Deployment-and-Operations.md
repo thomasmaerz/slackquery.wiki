@@ -1,51 +1,42 @@
 # Deployment and Operations
 
-This guide uses generic paths and hostnames. Adapt them to your environment and
-keep archived content on a trusted network.
+## Example deployment
 
-## Deployment shape
-
-| Service | Example |
+| Service | Value |
 |---|---|
-| MCP endpoint | `https://slackquery.example.com/mcp` |
-| Liveness | `https://slackquery.example.com/healthz` |
-| Readiness | `https://slackquery.example.com/readyz` |
-| Dagster UI | `https://dagster.example.com` |
-| Embedding endpoint | `https://embeddings.example.com` |
+| MCP | `http://mcp-host:8181/mcp` |
+| Liveness | `http://mcp-host:8181/healthz` |
+| Readiness | `http://mcp-host:8181/readyz` |
+| Metrics | `http://mcp-host:8181/metrics` |
+| Dagster UI | `http://dagster-host:3000` |
+| Code location | `slackquery` |
+| Schedule | `slackquery_hourly_reconciliation` |
+| PyTorch CUDA embeddings | `http://embedding-host:11435` |
+| Ollama transport | `http://ollama-host:11434` |
 
-These are documentation placeholders, not live services. Use TLS at the network
-edge and private routing or equivalent access controls.
+## Example paths
 
-## Filesystem layout
+| Setting | Default path |
+|---|---|
+| `SLACKQUERY_CANONICAL_DB` | `/path/to/slackpipe.duckdb` |
+| `SLACKQUERY_STATE_DB` | `/srv/slackquery/state/slackquery.duckdb` |
+| `SLACKQUERY_ARTIFACT_DIR` | `/srv/slackquery/artifacts` |
+| `SLACKQUERY_CURRENT_LINK` | `/srv/slackquery/artifacts/current.duckdb` |
+| `SLACKQUERY_DUCKDB_EXTENSION_DIR` | `/srv/slackquery/extensions` |
+| `SLACKQUERY_ATTACHMENT_ROOT` | `/srv/slackquery/attachments` |
 
-| Setting | Example path | Access |
-|---|---|---|
-| `SLACKQUERY_CANONICAL_DB` | `/srv/slackpipe/data/slackpipe.duckdb` | Read-only |
-| `SLACKQUERY_STATE_DB` | `/srv/slackquery/state/slackquery.duckdb` | Pipeline read/write |
-| `SLACKQUERY_ARTIFACT_DIR` | `/srv/slackquery/artifacts` | Builder/publisher read/write |
-| `SLACKQUERY_CURRENT_LINK` | `/srv/slackquery/artifacts/current.duckdb` | Service read-only |
-| `SLACKQUERY_DUCKDB_EXTENSION_DIR` | `/srv/slackquery/extensions` | Shared extension cache |
+The canonical database is always read-only to Slackquery. State, artifacts, and
+the extension cache are Slackquery-owned.
 
-Keep canonical data, mutable state, immutable artifacts, and the extension cache
-on separate mounts or with explicit permissions. Never grant Slackquery write
-access to the canonical database.
+## Manual lifecycle
 
-## Initial setup
-
-From the project root:
+### Verify configuration and model
 
 ```bash
 cp .env.example .env
 uv sync --extra dev
 uv run slackquery embedding-status
 ```
-
-Configure at least the canonical database, state database, artifact directory,
-extension directory, selected embedding backend, private embedding URL, and the
-expected model revision. Store an optional bearer token in a secret manager or
-protected environment file; do not commit it.
-
-## Manual lifecycle
 
 ### Project and embed
 
@@ -54,118 +45,130 @@ uv run slackquery project
 uv run slackquery embed
 ```
 
-For bounded maintenance work:
+Use `--max-items` to bound one embedding run:
 
 ```bash
 uv run slackquery embed --max-items 1000
 ```
 
-Projection and embedding mutate only Slackquery state. Embedding work is leased,
-checkpointed, and resumable.
+Projection and embedding mutate only Slackquery's state database. Embedding is
+checkpointed and resumable.
 
 ### Build, validate, and publish
 
 ```bash
 uv run slackquery build
-
-ARTIFACT=/srv/slackquery/artifacts/search-CANDIDATE.duckdb
-uv run slackquery validate --checksum "$ARTIFACT"
-uv run slackquery publish "$ARTIFACT"
+uv run slackquery validate --checksum \
+  /srv/slackquery/artifacts/search-<build-id>.duckdb
+uv run slackquery publish \
+  /srv/slackquery/artifacts/search-<build-id>.duckdb
 ```
 
-Replace `search-CANDIDATE.duckdb` with the candidate emitted by the build
-command. Build fails when current-generation vector coverage is incomplete.
-Publication accepts only an artifact inside the configured artifact directory,
-repeats validation, and updates the selector atomically.
+Build fails unless every active projected document has a successful current-
+generation vector. Publication requires the candidate to reside in the configured
+artifact directory and repeats structural/checksum validation before atomically
+switching `current.duckdb`.
 
 ### Run the MCP server
 
 ```bash
-uv run slackquery run --host "$SLACKQUERY_BIND_ADDRESS" --port 8080
+uv run slackquery run
 ```
 
-Terminate TLS and authentication at a trusted proxy if those controls are not
-provided directly by the process. Bind beyond loopback only when network policy
-is in place.
+Optional listen overrides:
 
-## Container deployment
+```bash
+uv run slackquery run --host 127.0.0.1 --port 8080
+```
+
+## Compose deployment
 
 ```bash
 docker compose up --build slackquery
 ```
 
-A hardened deployment should:
+The compose service:
 
-- mount the canonical archive read-only;
-- mount state, artifacts, and extensions separately;
-- use a read-only container root and a dedicated temporary filesystem;
-- drop Linux capabilities and enable `no-new-privileges`;
-- run as a non-root service account;
-- expose the MCP port only through an approved network path;
-- inject tokens through the platform secret facility.
+- publishes container port `8080` as host port `8181` by default;
+- defaults host binding to `127.0.0.1` unless
+  `SLACKQUERY_BIND_ADDRESS` is set;
+- mounts canonical Slackpipe data read-only;
+- mounts state, artifacts, and extensions separately;
+- uses a read-only root filesystem and `/tmp` tmpfs;
+- drops all capabilities and enables `no-new-privileges`.
 
-DuckDB FTS must be available in the configured extension directory to both the
-builder and MCP runtime. Do not rely on a writable default home directory in a
-read-only container.
+DuckDB FTS is preinstalled in `/srv/slackquery/extensions`. That directory must
+be writable during installation/build and mounted anywhere FTS is loaded. The
+read-only root filesystem makes the default home extension path unsuitable.
 
 ## Health and readiness
 
 ```bash
-curl -fsS https://slackquery.example.com/healthz
-curl -fsS https://slackquery.example.com/readyz
+curl -fsS http://mcp-host:8181/healthz
+curl -fsS http://mcp-host:8181/readyz
 ```
 
-- `/healthz` reports HTTP-process liveness and configuration. It does not prove
-  that the embedding backend can answer a request.
-- `/readyz` resolves and opens the selected artifact read-only, then reads its
+- `/healthz` reports process liveness and configured embedding backend/URL. It
+  does not call the model server.
+- `/readyz` resolves and opens the current artifact read-only, then reads its
   metadata. It returns `503` when no usable artifact is published.
 
-Semantic and hybrid searches can fail when the embedding endpoint is unavailable
-even while readiness is healthy. Monitor that dependency separately.
+Because semantic and hybrid requests create a query vector, they can fail if the
+embedding backend becomes unavailable even while readiness remains healthy.
 
 ## Authentication and exposure
 
 Set `SLACKQUERY_BEARER_TOKEN` to require `Authorization: Bearer ...` on MCP
-requests. Health endpoints may remain unauthenticated for probes.
+requests. Health endpoints remain public. Keep the value in a protected secret
+facility and never include it in Git, wiki source, command transcripts, or logs.
 
-- Keep tokens in a protected secret facility.
-- Do not include token values in Git, wiki pages, shell history, or logs.
-- Apply least-privilege network policy and preserve Slack-equivalent access
-  controls downstream.
-- Do not expose archived workspace content to the public Internet by default.
+The service is intended for a controlled LAN. Bind explicitly, apply firewall
+rules, and do not expose archived Slack data to the public Internet by default.
 
 ## Rollback
 
-1. Select a retained known-good artifact and matching manifest.
-2. Validate it with `slackquery validate --checksum`.
-3. Publish it with `slackquery publish`; do not edit the selector manually.
-4. Verify `/readyz` and smoke-test lexical, semantic, and hybrid modes.
-5. Pause or remediate scheduled reconciliation if it would immediately replace
-   the rollback.
+At least two immutable artifacts are retained; the default retention count is
+three.
 
-Rollback changes serving selection only. It does not mutate canonical data or
-erase newer enrichment state.
+1. Select a known-good `search-*.duckdb` and matching `.manifest.json`.
+2. Run `slackquery validate --checksum <artifact>`.
+3. Run `slackquery publish <artifact>` rather than editing the symlink manually.
+4. Verify `/readyz` and smoke-test all three retrieval modes.
+5. Pause or remediate hourly reconciliation if it would immediately replace the
+   rollback artifact.
+
+Rollback affects serving selection only. It does not mutate canonical Slackpipe
+or erase current Slackquery enrichment state.
 
 ## Backup and recovery
 
-- Back up the state database only while no writer is active.
+- Back up `slackquery.duckdb` only while no writer is active.
 - Preserve the current artifact/manifest and at least one prior known-good pair.
 - Treat artifacts as derived and rebuildable.
-- Treat state as rebuildable but expensive because it contains durable vectors
-  and retry history.
-- Back up the canonical archive under the upstream ingestion system's policy.
-- Test restore procedures in an isolated environment.
+- Treat state as rebuildable but expensive: it contains `representative message corpus` durable
+  content-addressed vectors in the validated deployment.
+- Canonical Slackpipe backup remains the Slackpipe owner's responsibility.
 
-## Routine operational checks
+## Operational checks
 
-- Verify Dagster daemon and code-location health.
-- Confirm recent schedule ticks launched successful runs.
+- Confirm Dagster daemons and the `slackquery` code location are healthy.
+- Confirm recent hourly schedule ticks launched successful runs.
 - Compare active projection, successful vector, artifact document, and artifact
   vector counts.
-- Confirm the blocking integrity check passed before publication.
-- Probe `/healthz` and `/readyz`.
-- Run `embedding-status` after backend or model changes.
+- Confirm the blocking integrity check passes.
+- Verify `/healthz` and `/readyz`.
+- Run `embedding-status` after backend/model changes.
 - Monitor artifact disk use and retention.
-- Track latency against [[Testing and Benchmarks|Testing-and-Benchmarks]].
+- Compare latency with [[Testing-and-Benchmarks]].
 
-See [[Dagster Orchestration|Dagster-Orchestration]] and [[Troubleshooting]].
+## Safety rules
+
+- Never make `/path/to/slackpipe.duckdb` writable to Slackquery.
+- Do not run competing state-database writers.
+- Do not bypass complete vector coverage or artifact checks.
+- Do not manually rewrite immutable artifacts.
+- Do not treat liveness as model health or readiness as relevance quality.
+- Do not claim the human relevance benchmark has completed.
+
+See [[Dagster-Orchestration]], [[Embeddings-and-Model-Identity]], and
+[[Troubleshooting]].

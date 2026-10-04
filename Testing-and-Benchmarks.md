@@ -2,7 +2,7 @@
 
 ## Repository checks
 
-Run from the project root:
+Run from the repository root:
 
 ```bash
 uv run pytest
@@ -10,34 +10,35 @@ uv run ruff check .
 uv run mypy src/slackquery
 ```
 
-The suite covers:
+The test suite covers:
 
 - canonical projection and tombstoning;
+- thread contexts, safe attachment extraction, and deterministic chunking;
 - content-addressed, resumable embedding behavior;
 - strict model identity and vector validation;
-- immutable build, validation, publication, retention, and rollback behavior;
+- immutable build, validation, publication, and retention behavior;
 - lexical, semantic, and hybrid retrieval;
+- route-aware weighted RRF, exact boosts, and diversity;
 - FTS query sanitization and parameterized filters;
 - cursor binding and rejection;
-- MCP tools, resources, liveness, and readiness;
+- MCP tool/resource and health/readiness contracts;
 - Dagster definitions and blocking integrity checks;
-- container and deployment contracts.
+- container/deployment contracts.
+- retention, rollback, backup/restore, and Gold validation.
 
 ## Measurement context
 
-The measurements below use a **representative ~46k-document corpus** with
-normalized 512-dimensional vectors and exact cosine scan. They preserve one
-observed performance record while omitting deployment identities, exact corpus
-counts, hardware model, host details, artifact names, and model digest.
+The maintained benchmark record predates Gold thread/file projection. It used a
+representative message-only corpus with normalized 512-dimensional vectors and
+exact cosine scan.
 
-> [!WARNING]
-> This is a throughput and latency benchmark, explicitly **not a relevance
-> evaluation**. It does not establish answer correctness, retrieval quality, or
-> user satisfaction.
+The benchmark source exists in the repository at
+[`docs/benchmarks.md`](https://github.com/thomasmaerz/slackquery/blob/main/docs/benchmarks.md).
 
-## Embedding throughput
+## Embedding endpoint
 
-Synthetic short-document requests were measured after warmup:
+A local PyTorch CUDA server was measured with synthetic short document inputs
+after warmup:
 
 | Batch | Elapsed | Throughput |
 |---:|---:|---:|
@@ -45,8 +46,10 @@ Synthetic short-document requests were measured after warmup:
 | 32 | 155.6 ms | 205.7 docs/s |
 | 128 | 602.6 ms | 212.4 docs/s |
 
-Transport changes do not require re-embedding when model revision, prefixes,
-dimension selection, normalization, and recipe are all verified as identical.
+These historical throughput measurements are not safe production batch defaults
+for every GPU. Use `SLACKQUERY_PYTORCH_EMBEDDING_BATCH_SIZE` and validate the
+target device. Compatible transports can share vectors only when model revision,
+prefixes, truncation, and normalization are identical.
 
 ## Retrieval latency
 
@@ -58,54 +61,61 @@ Eight representative queries, three iterations each:
 | Semantic exact cosine | 24 | 219.67 ms | 259.97 ms | 301.60 ms |
 | Hybrid RRF | 24 | 266.94 ms | 309.69 ms | 329.19 ms |
 
-Exact scan met the measured interactive target, so approximate indexing was not
-justified by this performance record.
+Exact scan meets the current interactive LAN target, so persisted experimental
+HNSW is not currently justified.
 
 ## Artifact build
 
-Building and indexing the representative corpus into an immutable DuckDB artifact
-took **6.75 seconds**. Checksum validation and a fresh read-only open completed
+Building and indexing the `representative message corpus`-document immutable DuckDB artifact took
+**6.75 seconds**. Artifact checksum validation and a fresh read-only open passed
 before publication.
+
+The observed published artifact is:
+
+```text
+/srv/slackquery/artifacts/search-<build-id>.duckdb
+```
 
 ## What these numbers do not prove
 
-No human-judged relevance benchmark was included. Therefore:
+These measurements characterize throughput and latency. They do **not** establish
+retrieval relevance, answer correctness, or user satisfaction. In particular:
 
-- hybrid RRF has not been shown to outperform either single retriever;
-- no nDCG, MRR, Recall@k, precision, or success@k result should be inferred;
-- latency on another CPU, accelerator, filesystem, network, or corpus may differ;
-- synthetic embedding throughput may not represent production message lengths;
-- capability promotion remains blocked on relevance evidence.
+- the human-judged relevance benchmark has not been completed;
+- RRF has not yet been proven no worse than the best single retriever on a judged
+  set;
+- no nDCG, MRR, Recall@k, or success@k result should be inferred;
+- Bronze promotion remains incomplete on the relevance gate.
 
 ## Required relevance evaluation
 
-Create a versioned set of real information needs covering:
+The design calls for a versioned set of at least 100–200 real information needs
+covering:
 
 - exact errors and exception text;
-- tickets, commits, URLs, filenames, products, names, channels, and acronyms;
-- paraphrased how, why, and decision questions;
+- tickets, commits, URLs, filenames, products, people, channels, and acronyms;
+- paraphrased how/why/decision questions;
 - incident chronology and thread-specific questions;
 - rare terms, misspellings, and no-answer cases;
-- file-to-message and message-to-file discovery if file chunks are introduced.
+- eventually file-to-message and message-to-file discovery.
 
-Pool candidates from BM25, semantic search, several RRF settings, and future
-retrievers. Knowledgeable reviewers should judge answer-bearing messages or
-threads. Report nDCG@10, MRR@10, Recall@10/50/100, success@k, zero-result and
-false-positive rates, and quality/latency by query slice.
+Candidates should be pooled from BM25, semantic retrieval, multiple RRF settings,
+and future retrievers. Knowledgeable reviewers should grade answer-bearing
+messages/threads. Planned metrics include nDCG@10, MRR@10, Recall@10/50/100,
+success@k, zero-result and false-positive rates, and per-slice latency/quality.
 
 Default RRF (`k=60`, window `100`, equal weights) is a baseline to test, not an
 unchangeable conclusion.
 
 ## Benchmark hygiene
 
-- Record a sanitized corpus-size band, artifact/generation aliases, backend
-  class, query-set version, concurrency, warmup, and iteration count.
-- Keep exact internal identifiers and source messages in private benchmark logs.
+- Record corpus count, artifact ID, generation ID, backend, query set version,
+  concurrency, warmup, and iterations.
 - Separate embedding-server time from DuckDB retrieval time where possible.
-- Preserve raw observations and report percentiles rather than averages alone.
-- Compare ANN recall with exact top-k before introducing approximate retrieval.
-- Use documented train/tuning and evaluation splits.
-- Treat archived content, judgments, and failure examples as sensitive data.
+- Preserve raw observations and report p50/p95/p99 rather than averages alone.
+- Compare ANN recall to exact top-k before introducing approximate retrieval.
+- Do not tune and evaluate on the same judged queries without documenting the
+  split.
+- Treat production Slack content and judgments as sensitive data.
 
-See [[Retrieval and RRF|Retrieval-and-RRF]] and
-[[Design Decisions|Design-Decisions]].
+See [[Retrieval-and-RRF]] and [[Design-Decisions]].

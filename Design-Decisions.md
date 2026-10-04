@@ -1,130 +1,157 @@
 # Design Decisions
 
-These decisions describe the implemented system and the evidence required before
-increasing complexity.
+This page records the implemented architectural choices and the evidence gates
+for future changes.
 
-## Immutable serving artifacts
+## Separate immutable search artifact
 
-**Decision:** enrich data in a Slackquery-owned state database, then create a new
-immutable DuckDB artifact for serving.
+**Decision:** project and enrich in a Slackquery-owned state database, then copy a
+complete serving subset into a new immutable DuckDB artifact.
 
-**Why:** immutable artifacts isolate readers from pipeline writes, enable
-fresh-process validation, make checksums meaningful, and provide an atomic
-rollback boundary.
+**Why:** DuckDB is not used here as a shared concurrent writer/reader serving
+database. Immutable artifacts isolate readers from pipeline mutation, permit
+fresh-process validation, make checksums meaningful, and allow atomic rollback.
 
-**Rejected:** serving directly from the canonical archive or mutable enrichment
+**Rejected:** serving directly from canonical Slackpipe or mutable enrichment
 state.
 
-## Canonical ownership stays upstream
+## Canonical ownership remains with Slackpipe
 
-**Decision:** attach the canonical DuckDB database read-only and write only to
-Slackquery-owned state and artifact locations.
+**Decision:** Slackquery attaches the canonical Slack DuckDB read-only and writes
+only its configured state and artifact directories.
 
-**Why:** one system remains authoritative for ingestion truth. Search-specific
-projection and enrichment cannot alter the archive.
+**Why:** this preserves a single canonical owner and prevents search enrichment
+from changing ingestion truth.
 
-## One vector space for documents and queries
+## One generalist embedding model
 
-**Decision:** use one general-purpose embedding model and one transformation
-contract for indexed messages and search queries.
+**Decision:** use one `nomic-embed-text:v1.5` vector space for messages, file
+chunks, and queries. Thread-context documents contribute contextual candidates
+without requiring duplicate vectors.
 
-**Why:** direct cosine comparison requires compatible vector spaces. Separate
-models would require independent retrievers and another fusion layer even if
-their output dimensions matched.
+**Why:** one space permits direct semantic comparison. A separate message model
+and file model would create incompatible spaces even if dimensions happened to
+match, requiring separate retrievers and rank fusion.
 
-## Complete vector-generation identity
+## Pinned vector generation identity
 
-**Decision:** pin model revision, native and stored dimensions, prefixes,
-truncation order, normalization, metric, and text-recipe version.
+**Decision:** production deployments should pin the exact server digest, native
+dimension, first-512 truncation, L2 normalization, distinct query/document
+prefixes, and recipe versioning.
 
-**Why:** a model name or endpoint URL does not establish vector compatibility.
-The full generation contract does.
+**Why:** model names and endpoint URLs do not guarantee vector compatibility.
+The full transformation contract does.
 
-**Consequence:** a transport may change without re-embedding only when every
-vector-defining property is verified as identical. The exact expected revision
-is deployment configuration and is intentionally not published here.
+**Consequence:** PyTorch CUDA and Ollama can share existing vectors when every
+generation-defining property matches. Transport itself is not identity.
 
 ## Exact cosine before ANN
 
-**Decision:** use exact cosine scan over normalized fixed-width vectors.
+**Decision:** use exact cosine scan over `FLOAT[512]` vectors.
 
-**Why:** measured semantic and hybrid latency meet the current interactive target
-at the representative corpus scale. Exact retrieval is deterministic, easy to
-operate, and provides the reference set for future ANN recall evaluation.
+**Why:** at `representative message corpus` active documents, measured semantic p95 is `259.97 ms` and
+hybrid p95 is `309.69 ms`, meeting the current interactive LAN target. Exact
+retrieval is simple, deterministic, and the reference for any future ANN recall
+evaluation.
 
-**Deferred:** persisted HNSW or another vector engine. Introduce ANN only when an
-accepted latency or cost SLO is missed and Recall@k against exact retrieval meets
-an agreed threshold.
+**Deferred:** persisted DuckDB VSS/HNSW or another vector engine. Introduce ANN
+only after measured latency/cost violates an accepted SLO and Recall@100 against
+exact retrieval meets the agreed target.
 
-## Independent lexical and semantic retrievers
+## FTS/BM25 plus semantic retrieval
 
-**Decision:** retain both BM25 and semantic retrieval.
+**Decision:** keep independent lexical and semantic retrievers.
 
-**Why:** archives contain exact incident strings, ticket references, URLs,
-filenames, code, and acronyms where lexical matching excels, alongside conceptual
-or paraphrased questions where embeddings can help.
+**Why:** Slack contains exact incident strings, IDs, URLs, filenames, code, and
+acronyms where lexical matching excels, plus paraphrases and conceptual questions
+where embeddings help.
 
-## RRF instead of raw-score addition
+## Reciprocal rank fusion instead of raw-score addition
 
-**Decision:** fuse bounded lexical and semantic rankings with equal-weight
-reciprocal rank fusion.
+**Decision:** route exact, conceptual, and mixed queries, then fuse lexical,
+semantic, and contextual candidate lists with weighted RRF, `k=60`.
 
-**Why:** BM25 and cosine values have incompatible, query-dependent scales. RRF
-uses rank, handles candidates missing from one list, and avoids fragile score
-calibration.
+**Why:** BM25 and cosine scores have incompatible, query-dependent scales. RRF
+uses rank, avoids brittle score calibration, and handles candidates missing from
+one list naturally.
 
-**Caveat:** RRF is a baseline, not a relevance conclusion. Human-judged
-evaluation remains required.
+**Caveat:** this is a baseline to evaluate. The human-judged relevance benchmark
+has not been completed, so RRF superiority is not claimed.
 
 ## Atomic messages as retrieval units
 
-**Decision:** index and rank individual messages, then fetch bounded channel or
+**Decision:** embed and rank individual messages, then retrieve bounded channel or
 thread context on demand.
 
-**Why:** atomic messages preserve precise citations, reduce edit cost, avoid
-duplicating whole threads in every vector, and reduce truncation of the matching
-reply.
+**Why:** atomic messages preserve precise citations, avoid repeating entire
+threads in every vector, reduce edit cost, and reduce truncation of the actual
+matching reply.
 
-**Future evaluation:** add thread-aware representations as a separate retriever
-without discarding atomic retrieval.
+**Silver candidate:** evaluate root+reply or thread-level representations as
+separate retrievers without discarding atomic retrieval.
 
 ## Structured MCP instead of SQL access
 
-**Decision:** expose bounded, read-only tools over MCP Streamable HTTP.
+**Decision:** expose four bounded, read-only tools over MCP Streamable HTTP.
 
-**Why:** structured tools enforce limits, parameterized filters, stable records,
-provenance, and a smaller security surface than arbitrary SQL or filesystem
-access.
+**Why:** structured tools enforce query limits, parameterized filters, stable
+records, provenance, and a smaller security surface than arbitrary SQL or paths.
 
-## Durable state outside orchestration metadata
+## Durable state in DuckDB, not Dagster events
 
-**Decision:** keep per-item embedding state, retries, leases, vectors, and build
-history in the state database rather than relying on Dagster events.
+**Decision:** store per-item embedding state, retries, leases, vectors, and build
+history in `/srv/slackquery/state/slackquery.duckdb`.
 
-**Why:** work survives process and orchestration restarts and can resume without
-treating the control plane as the data store.
+**Why:** work survives process/run restarts and can be resumed without treating
+orchestration metadata as the data store.
 
-## Capability tiers
+## Bronze, Silver, and Gold
 
-| Tier | Evidence gate |
-|---|---|
-| Bronze | Existing implementation plus a completed human-judged relevance baseline |
-| Silver | Judged contextual retrieval, optional file chunks, safe generation migration, and quality regression gates |
-| Gold | Demonstrated need and measured benefit for ANN, reranking, advanced fusion, blue-green serving, formal SLOs, and disaster-recovery rehearsal |
+These levels are promotion gates, not marketing labels.
 
-The core Bronze implementation exists, but promotion remains incomplete until
-the relevance gate is met.
+### Bronze: current implementation, incomplete promotion
+
+Implemented scope:
+
+- messages only;
+- one verified 512-dimensional generation;
+- immutable artifact;
+- FTS + exact cosine + RRF (`k=60`, window `100`);
+- four MCP tools;
+- manual and hourly reconciliation;
+- checks, checksum, atomic publication, and rollback retention.
+
+Evidence status:
+
+- corpus/vector coverage is `representative message corpus`/`representative message corpus` in the validated artifact;
+- fresh read-only/checksum validation passed;
+- latency and build time were measured;
+- **human relevance evaluation remains outstanding**, so Bronze promotion is not
+  complete.
+
+### Silver: partial foundations only
+
+Existing foundations include content-addressed incremental embeddings, durable
+retry state, and scheduled repair. Still required are judged contextual thread
+retrieval, file chunks when source extraction exists, dual-generation migration
+operations, quality regression gates, and stronger freshness automation.
+
+### Gold: future and evidence-driven
+
+Gold candidates include ANN, reranking, calibrated routing, multiple learned or
+specialized retrievers, blue/green MCP serving, retained quality history,
+alerting/SLO ownership, and rehearsed disaster recovery. None should be promoted
+without judged gain or operational need.
 
 ## Decision triggers
 
-- Add ANN only when exact scan misses an accepted latency or cost SLO.
-- Add a reranker only when judged quality gain justifies latency and complexity.
-- Add file chunks only after reliable attachment extraction exists and is
-  evaluated independently.
-- Change RRF parameters only from recorded judged experiments.
-- Change vector identity only through a new generation and explicit migration.
-- Expand the public surface only with bounded inputs, stable provenance, and
-  equivalent access control.
+- Add ANN only when exact scan misses an accepted latency/cost SLO.
+- Add a reranker only when judged quality gain justifies added latency and
+  complexity.
+- Add file chunks only when attachment text extraction is actually available and
+  independently evaluated.
+- Change RRF parameters only from recorded judged evidence.
+- Change embedding generation only with explicit migration and complete artifact
+  separation.
 
-See [[Testing and Benchmarks|Testing-and-Benchmarks]] and
-[[Embeddings and Model Identity|Embeddings-and-Model-Identity]].
+See [[Testing-and-Benchmarks]] and [[Architecture]].

@@ -1,11 +1,14 @@
 # Retrieval and RRF
 
-Slackquery provides lexical, semantic, and hybrid retrieval over one immutable
-artifact. Every mode returns message-level records with source provenance.
+Slackquery supports lexical, semantic, and hybrid retrieval over one immutable
+artifact. Results can be messages or file chunks; thread-context documents add
+ranking context and map back to message evidence.
 
 ## Lexical retrieval
 
-Lexical mode uses DuckDB FTS/BM25 over normalized lexical text.
+Lexical mode uses DuckDB FTS/BM25 over `text_lexical`.
+
+The artifact FTS configuration is:
 
 | Option | Value |
 |---|---|
@@ -14,104 +17,113 @@ Lexical mode uses DuckDB FTS/BM25 over normalized lexical text.
 | Lowercase | enabled |
 | Accent stripping | enabled |
 
-Query text is length-capped, tokenized with a conservative allowlist, limited to
-a bounded token count, and safely quoted for the generated FTS macro. Metadata
-filters remain parameterized.
-
-Use lexical mode for exact errors, ticket references, identifiers, URLs,
-filenames, code, acronyms, names, and distinctive phrases.
+Query text is capped, tokenized with a conservative allowlist, and limited to 64
+tokens before it is safely quoted for the generated FTS macro. Metadata filter
+values remain parameterized. Lexical mode is best for exact errors, identifiers,
+URLs, filenames, code, acronyms, names, and distinctive phrases.
 
 ## Semantic retrieval
 
 Semantic mode:
 
-1. adds the configured query prefix;
-2. calls the verified private embedding endpoint;
-3. applies the configured dimension selection;
-4. validates and L2-normalizes the query vector;
-5. computes exact cosine similarity against filtered stored vectors;
-6. orders by descending similarity.
+1. prepends `search_query: ` to the query;
+2. calls the validated local embedding endpoint;
+3. takes native dimensions `0:512`;
+4. L2-normalizes the vector;
+5. computes exact DuckDB `array_cosine_similarity` against filtered stored
+   vectors;
+6. ranks by descending cosine score.
 
-This is an exact scan, not ANN. It avoids approximate-index recall risk and acts
-as a deterministic reference at the current corpus scale.
+This is an exact scan, not ANN/HNSW. It avoids approximate-index recall risk and
+experimental persisted-index behavior until measured SLO evidence justifies it.
 
 ## Hybrid retrieval
 
-Hybrid mode obtains bounded lexical and semantic candidate lists independently.
-It does not add BM25 and cosine values because their scales and distributions are
-not comparable.
+Hybrid mode classifies queries as exact, conceptual, or mixed, then retrieves
+lexical, semantic, and contextual candidates. It does not add BM25 and cosine
+values because their scales and query-dependent distributions are incompatible.
 
-For document `d`, equal-weight reciprocal rank fusion is:
+For document `d`, weighted reciprocal rank fusion is:
 
 ```text
-RRF(d) = lexical contribution + semantic contribution
+RRF(d) = lexical contribution + semantic contribution + context contribution
 
-lexical contribution  = 1 / (60 + lexical_rank(d))  when present, otherwise 0
-semantic contribution = 1 / (60 + semantic_rank(d)) when present, otherwise 0
+source contribution = source_weight / (60 + source_rank(d))
 ```
 
-| Parameter | Default |
+Defaults:
+
+| Parameter | Value |
 |---|---:|
 | RRF `k` | `60` |
 | Candidate window per retriever | `100` |
 | Lexical weight | `1.0` |
 | Semantic weight | `1.0` |
 
-The union is ordered by fused score with a stable document tie-break. Results
-include component rank and score as well as fused score.
+The candidate union is ordered by fused score and a stable document-ID tie-break,
+then joined back to message metadata. Component rank and score are returned with
+the fused score.
 
-RRF is a robust baseline, not a proven relevance result. A judged query set must
-compare lexical-only, semantic-only, default RRF, and a small parameter grid.
+RRF is a robust baseline, not a completed relevance finding. A human-judged query
+set still must compare lexical-only, semantic-only, default RRF, and a small
+parameter grid. Do not claim that hybrid relevance has been proven superior.
 
 ## Filters
 
 `search_slack` supports:
 
-- workspace, channel, and author filters using stable source identifiers;
-- inclusive start and end timestamps in Unix epoch microseconds;
-- bounded result limits;
-- an opaque pagination cursor.
+- `workspace_ids`;
+- `channel_ids`;
+- `author_ids`;
+- `start_ts_us` and `end_ts_us` inclusive bounds;
+- message document kind internally;
+- `limit` and opaque `cursor`.
 
-Filters apply independently to each retriever before fusion. Discover valid
-scopes with `list_slack_scopes` rather than guessing identifiers from labels.
+Filters are applied to each retriever before fusion. Time values are Unix epoch
+microseconds. The default maximum is 100 values per filter list and 50 returned
+results per call.
 
 ## Pagination
 
-The opaque cursor encodes the artifact identity, a request fingerprint, and an
-offset. It is validated on reuse.
+The cursor contains an encoded artifact ID, a fingerprint of query/mode/filters,
+and an offset. It is intentionally opaque and validated on reuse.
 
-A cursor is rejected when:
+A cursor becomes invalid when:
 
 - a different artifact is published;
-- query text or mode changes;
-- a filter changes;
-- it is malformed or its offset is invalid.
+- query text changes;
+- mode changes;
+- any filter changes;
+- it is malformed or its offset is out of range.
 
-Restart pagination without the cursor after publication or request changes.
+Restart pagination without the cursor after an hourly artifact change.
 
 ## Message and thread expansion
 
-Search ranks atomic messages. Context is fetched only for promising results:
+Retrieval ranks atomic messages. This preserves precise citations and avoids
+duplicating or truncating whole-thread text in every vector.
 
-- `get_slack_message` returns an exact message and optional bounded chronological
-  neighbors from the same channel;
-- `get_slack_thread` returns the selected thread chronologically.
+- `get_slack_message(document_id, context_before, context_after)` fetches one
+  exact message and bounded chronological same-channel neighbors.
+- `get_slack_thread(thread_id, limit)` fetches the matching thread
+  chronologically.
 
-Channel neighbors are not necessarily part of the same discussion. Use thread
-expansion before making claims about thread context or chronology.
+Context should be requested after identifying a promising hit. Same-channel
+neighbors are not necessarily part of the same discussion; use thread expansion
+for thread claims.
 
 ## Interpreting results
 
 - BM25, cosine, and RRF scores are ranking signals, not probabilities.
-- A high semantic score does not prove factual equivalence.
-- No result does not prove absence; filters, archive coverage, deletion, empty
-  text, naming, and spelling can hide relevant messages.
-- Preserve source metadata and permalink where recipients have appropriate
-  access.
+- A high semantic score is not proof of factual equivalence.
+- A zero-result response is not proof of absence. Filters, archive coverage,
+  deletion, empty text, naming, and spelling can hide relevant messages.
+- Cite workspace, channel, author, timestamp, `document_id`, and permalink when
+  available.
 
-## Observed retrieval latency
+## Measured latency
 
-Eight representative queries with three iterations each produced:
+Eight representative queries, three iterations each, produced:
 
 | Mode | Requests | p50 | p95 | Maximum |
 |---|---:|---:|---:|---:|
@@ -120,4 +132,4 @@ Eight representative queries with three iterations each produced:
 | Hybrid RRF | 24 | 266.94 ms | 309.69 ms | 329.19 ms |
 
 These are latency measurements, not human relevance results. See
-[[Testing and Benchmarks|Testing-and-Benchmarks]].
+[[Testing-and-Benchmarks]].

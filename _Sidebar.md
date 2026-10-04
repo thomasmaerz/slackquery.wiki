@@ -21,3 +21,8 @@
 🔌 **Integrate**
 
 - [[MCP Client Setup|MCP-Client-Setup]]
+
+**Sister project**
+
+- [Slackpipe](https://github.com/thomasmaerz/slackpipe)
+- [Slackpipe docs](https://github.com/thomasmaerz/slackpipe-docs)
